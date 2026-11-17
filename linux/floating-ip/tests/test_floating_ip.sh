@@ -5,7 +5,7 @@ set -euo pipefail
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 SUITE_ROOT=$(mktemp -d)
 trap 'rm -rf -- "$SUITE_ROOT"' EXIT
-export TEST_ROOT TEST_MAIN_IP TEST_DOWNLOAD TEST_VERSION_DOWNLOAD
+export TEST_ROOT TEST_MAIN_IP TEST_DOWNLOAD TEST_VERSION_DOWNLOAD TEST_INTERFACE
 mkdir -p "$SUITE_ROOT/mocks"
 
 cat > "$SUITE_ROOT/mocks/install" <<'EOF'
@@ -36,19 +36,71 @@ EOF
 
 cat > "$SUITE_ROOT/mocks/ip" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
 echo "ip $*" >> "$TEST_ROOT/commands.log"
-[[ ! -f "$TEST_ROOT/fail-route" ]] || exit 1
-[[ "$*" == "-4 route get 1.1.1.1 oif "* ]] || exit 2
-printf '1.1.1.1 via 5.75.198.193 dev %s src %s uid 0\n' "${*: -1}" "$TEST_MAIN_IP"
+case "$*" in
+    "-4 route get 1.1.1.1"*)
+        [[ ! -f "$TEST_ROOT/fail-route" ]] || exit 1
+        interface="${TEST_INTERFACE:-eth0}"
+        if [[ "$*" == *" oif "* ]]; then interface="${*: -1}"; fi
+        printf '1.1.1.1 via 5.75.198.193 dev %s src %s uid 0\n' "$interface" "$TEST_MAIN_IP"
+        ;;
+    "link show dev "*)
+        [[ "${*: -1}" == "${FLOATING_IP_INTERFACE:-${TEST_INTERFACE:-eth0}}" ]] || exit 1
+        ;;
+    "-j link show dev "*)
+        printf '[{"ifname":"%s","address":"52:54:00:12:34:56"}]\n' "${*: -1}"
+        ;;
+    "-4 -o address show dev "*)
+        printf '2: %s inet %s/26 scope global\n' "${*: -1}" "$TEST_MAIN_IP"
+        while read -r address; do
+            [[ -z "$address" ]] || printf '2: %s inet %s scope global\n' "${*: -1}" "$address"
+        done < "$TEST_ROOT/addresses.live"
+        ;;
+    "-4 address add "*|"-4 address del "*)
+        action="$3"
+        address="$4"
+        if [[ -f "$TEST_ROOT/fail-address-$action" ]]; then
+            rm -f "$TEST_ROOT/fail-address-$action"
+            exit 1
+        fi
+        if [[ -f "$TEST_ROOT/skip-address-$action" ]]; then
+            rm -f "$TEST_ROOT/skip-address-$action"
+            exit 0
+        fi
+        if [[ "$action" == add ]]; then
+            echo "$address" >> "$TEST_ROOT/addresses.live"
+        else
+            awk -v a="$address" '$0 != a' "$TEST_ROOT/addresses.live" > "$TEST_ROOT/addresses.next"
+            mv "$TEST_ROOT/addresses.next" "$TEST_ROOT/addresses.live"
+        fi
+        ;;
+    *) echo "Unexpected IP operation: $*" >&2; exit 2 ;;
+esac
 EOF
 
 cat > "$SUITE_ROOT/mocks/netplan" <<'EOF'
 #!/usr/bin/env bash
+set -euo pipefail
 echo "netplan $*" >> "$TEST_ROOT/commands.log"
+[[ "${2:-}" == --root-dir && -n "${3:-}" ]] || exit 2
+root="$3"
+case "$root" in "$TEST_ROOT"/work.*/netplan-root) ;; *) exit 2 ;; esac
 if [[ -f "$TEST_ROOT/fail-netplan-$1" ]]; then
     rm -f "$TEST_ROOT/fail-netplan-$1"
     exit 1
 fi
+case "$1" in
+    get)
+        # The legacy file must be excluded when resolving the base definition.
+        [[ ! -f "$root/etc/netplan/60-floating-ip.yaml" ]] || exit 2
+        cat "$TEST_ROOT/base.yaml"
+        ;;
+    generate)
+        cp "$root/etc/netplan/60-floating-ip.yaml" "$TEST_ROOT/generated-overlay.yaml"
+        ;;
+    *) echo "Disallowed network operation: $*" >&2; exit 2 ;;
+esac
 EOF
 
 cat > "$SUITE_ROOT/mocks/systemctl" <<'EOF'
@@ -110,16 +162,31 @@ export PATH="$SUITE_ROOT/mocks:$PATH"
 reset_case() {
     TEST_ROOT=$(mktemp -d "$SUITE_ROOT/case.XXXXXXXX")
     TEST_MAIN_IP=5.75.198.197
+    TEST_INTERFACE=eth0
+    : > "$TEST_ROOT/addresses.live"
+    cat > "$TEST_ROOT/base.yaml" <<'EOF'
+network:
+  version: 2
+  ethernets:
+    cloud-public:
+      match:
+        macaddress: "52:54:00:12:34:56"
+      set-name: eth0
+      dhcp4: true
+      nameservers:
+        addresses: [192.0.2.53]
+EOF
     TEST_DOWNLOAD="$TEST_ROOT/download.sh"
     TEST_VERSION_DOWNLOAD="$TEST_ROOT/remote.VERSION"
     cp "$SCRIPT_DIR/VERSION" "$TEST_VERSION_DOWNLOAD"
     unset FLOATING_IP_INTERFACE
-    mkdir -p "$TEST_ROOT/bin" "$TEST_ROOT/netplan" "$TEST_ROOT/systemd"
+    mkdir -p "$TEST_ROOT/bin" "$TEST_ROOT/etc/netplan" "$TEST_ROOT/systemd"
     : > "$TEST_ROOT/commands.log"
     # Only this private copy bypasses root and uses sandboxed system paths.
     sed \
         -e 's|INSTALL_PATH="/usr/local/bin/floating-ip"|INSTALL_PATH="$TEST_ROOT/bin/floating-ip"|' \
-        -e 's|CONFIG="/etc/netplan/60-floating-ip.yaml"|CONFIG="$TEST_ROOT/netplan/60-floating-ip.yaml"|' \
+        -e 's|CONFIG="/etc/netplan/60-floating-ip.yaml"|CONFIG="$TEST_ROOT/etc/netplan/60-floating-ip.yaml"|' \
+        -e 's|NETPLAN_ROOT="/"|NETPLAN_ROOT="$TEST_ROOT"|' \
         -e 's|STATE_DIR="/etc/floating-ip"|STATE_DIR="$TEST_ROOT/state"|' \
         -e 's|SERVICE_FILE="/etc/systemd/system/floating-ip-snat.service"|SERVICE_FILE="$TEST_ROOT/systemd/floating-ip-snat.service"|' \
         -e 's|LOCK_FILE="/run/lock/floating-ip.lock"|LOCK_FILE="$TEST_ROOT/floating-ip.lock"|' \
@@ -142,7 +209,7 @@ pass() { printf 'PASS: %s\n' "$1"; }
 
 reset_case
 run > /dev/null
-contains "$TEST_ROOT/bin/floating-ip" 'VERSION="2.0.0"'
+contains "$TEST_ROOT/bin/floating-ip" 'VERSION="2.0.1"'
 run add 167.233.190.39 --snat > /dev/null
 contains "$TEST_ROOT/state/snat.tsv" $'5.75.198.197/32\t167.233.190.39\teth0'
 contains "$TEST_ROOT/rules.active" '-s 5.75.198.197/32 -o eth0 -m conntrack --ctstate NEW -j SNAT --to-source 167.233.190.39'
@@ -196,21 +263,21 @@ cmp "$TEST_ROOT/snat.expected" "$TEST_ROOT/state/snat.tsv"
 cmp "$TEST_ROOT/rules.expected" "$TEST_ROOT/rules.active"
 pass 'iptables failure restores the previous persisted and active mappings'
 
-cp "$TEST_ROOT/netplan/60-floating-ip.yaml" "$TEST_ROOT/netplan.expected"
-touch "$TEST_ROOT/fail-netplan-apply"
+cp "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" "$TEST_ROOT/etc/netplan.expected"
+touch "$TEST_ROOT/fail-address-del"
 expect_failure run remove 167.233.190.40
-cmp "$TEST_ROOT/netplan.expected" "$TEST_ROOT/netplan/60-floating-ip.yaml"
+cmp "$TEST_ROOT/etc/netplan.expected" "$TEST_ROOT/etc/netplan/60-floating-ip.yaml"
 cmp "$TEST_ROOT/snat.expected" "$TEST_ROOT/state/snat.tsv"
 cmp "$TEST_ROOT/rules.expected" "$TEST_ROOT/rules.active"
-pass 'failed address removal rolls back Netplan and dependent SNAT mappings'
+pass 'failed live address removal restores persistence and dependent SNAT'
 
 run snat remove > /dev/null
 absent "$TEST_ROOT/state/snat.tsv" '5.75.198.197/32'
-contains "$TEST_ROOT/netplan/60-floating-ip.yaml" '167.233.190.40/32'
+contains "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" '167.233.190.40/32'
 run remove 167.233.190.39 > /dev/null
 absent "$TEST_ROOT/state/snat.tsv" '167.233.190.39'
 run remove 167.233.190.40 > /dev/null
-contains "$TEST_ROOT/netplan/60-floating-ip.yaml" 'addresses: []'
+contains "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'addresses: []'
 [[ ! -s "$TEST_ROOT/state/snat.tsv" ]] || fail 'dependent mappings remain'
 absent "$TEST_ROOT/rules.active" '-j SNAT'
 pass 'automatic source removal, dependent cleanup and last address removal'
@@ -219,7 +286,7 @@ reset_case
 run install > /dev/null
 touch "$TEST_ROOT/fail-netplan-generate"
 expect_failure run add 167.233.190.39
-[[ ! -f "$TEST_ROOT/netplan/60-floating-ip.yaml" ]] || fail 'failed initial Netplan config remains'
+[[ ! -f "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" ]] || fail 'failed initial Netplan config remains'
 pass 'failed first address addition restores the absence of a configuration'
 
 expect_failure run add 999.1.2.3
@@ -239,7 +306,7 @@ reset_case
 run install > /dev/null
 export FLOATING_IP_INTERFACE=ens3
 run add 167.233.190.39 --snat > /dev/null
-contains "$TEST_ROOT/netplan/60-floating-ip.yaml" 'ens3:'
+contains "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" '# interface: ens3'
 contains "$TEST_ROOT/state/snat.tsv" $'5.75.198.197/32\t167.233.190.39\tens3'
 unset FLOATING_IP_INTERFACE
 bash "$TEST_ROOT/bin/floating-ip" snat restore
@@ -247,21 +314,136 @@ contains "$TEST_ROOT/rules.active" '-o ens3'
 pass 'alternative interface is saved and survives environment-free restore'
 
 reset_case
+run install > /dev/null
+mkdir -p "$TEST_ROOT/etc/netplan"
+cp "$TEST_ROOT/base.yaml" "$TEST_ROOT/etc/netplan/50-cloud-init.yaml"
+cp "$TEST_ROOT/base.yaml" "$TEST_ROOT/base.expected"
+run add 167.233.190.39 > /dev/null
+contains "$TEST_ROOT/addresses.live" '167.233.190.39/32'
+contains "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'cloud-public:'
+absent "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'renderer:'
+absent "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'dhcp4:'
+absent "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'eth0:'
+cmp "$TEST_ROOT/base.expected" "$TEST_ROOT/etc/netplan/50-cloud-init.yaml"
+contains "$TEST_ROOT/commands.log" 'ip -4 address add 167.233.190.39/32 dev eth0'
+absent "$TEST_ROOT/commands.log" 'netplan apply'
+absent "$TEST_ROOT/commands.log" 'systemctl restart'
+absent "$TEST_ROOT/commands.log" 'address flush'
+[[ $(grep -c '^netplan generate --root-dir ' "$TEST_ROOT/commands.log") -eq 1 ]] || fail 'validation was not isolated'
+pass 'cloud-init logical ID is reused without changing DHCP, renderer or the running network'
+
+: > "$TEST_ROOT/addresses.live"
+run add 167.233.190.39 > /dev/null
+contains "$TEST_ROOT/addresses.live" '167.233.190.39/32'
+[[ $(grep -c '167.233.190.39/32' "$TEST_ROOT/etc/netplan/60-floating-ip.yaml") -eq 1 ]] || fail 'duplicate persistent IP'
+pass 'repeating add repairs an address missing from the live interface'
+
+cp "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" "$TEST_ROOT/etc/netplan.expected"
+touch "$TEST_ROOT/fail-address-add"
+expect_failure run add 167.233.190.40
+cmp "$TEST_ROOT/etc/netplan.expected" "$TEST_ROOT/etc/netplan/60-floating-ip.yaml"
+absent "$TEST_ROOT/addresses.live" '167.233.190.40/32'
+touch "$TEST_ROOT/skip-address-add"
+expect_failure run add 167.233.190.40
+cmp "$TEST_ROOT/etc/netplan.expected" "$TEST_ROOT/etc/netplan/60-floating-ip.yaml"
+pass 'failed or ineffective address addition does not persist a false success'
+
+TEST_INTERFACE=ens3
+expect_failure run add 167.233.190.40
+cmp "$TEST_ROOT/etc/netplan.expected" "$TEST_ROOT/etc/netplan/60-floating-ip.yaml"
+pass 'switching interfaces is rejected before changing managed addresses'
+
+reset_case
+run install > /dev/null
+TEST_INTERFACE=ens3
+cat > "$TEST_ROOT/base.yaml" <<'EOF'
+network:
+  version: 2
+  renderer: NetworkManager
+  ethernets:
+    ens3:
+      dhcp4: true
+EOF
+run add 167.233.190.39 > /dev/null
+contains "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'ens3:'
+contains "$TEST_ROOT/commands.log" 'ip -4 address add 167.233.190.39/32 dev ens3'
+absent "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'renderer:'
+pass 'default-route interface detection also supports a plain interface ID and keeps the base renderer'
+
+reset_case
+run install > /dev/null
+cat > "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" <<'EOF'
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    eth0:
+      addresses:
+        - 167.233.190.39/32
+EOF
+run add 167.233.190.39 > /dev/null
+contains "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'cloud-public:'
+absent "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" 'renderer:'
+contains "$TEST_ROOT/addresses.live" '167.233.190.39/32'
+pass 'legacy standalone eth0 overlay is migrated to the existing cloud definition'
+
+reset_case
+run install > /dev/null
+cat > "$TEST_ROOT/base.yaml" <<'EOF'
+network:
+  version: 2
+  ethernets:
+    eth0:
+      addresses: [167.233.190.39/32]
+EOF
+expect_failure run add 167.233.190.39
+expect_failure run add "$TEST_MAIN_IP"
+[[ ! -f "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" ]] || fail 'base/main IP was accepted'
+absent "$TEST_ROOT/commands.log" 'ip -4 address add'
+pass 'base addresses and the primary IPv4 cannot become removable floating IPs'
+
+reset_case
+run install > /dev/null
+cat >> "$TEST_ROOT/base.yaml" <<'EOF'
+    eth0:
+      dhcp4: true
+EOF
+expect_failure run add 167.233.190.39
+[[ ! -f "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" ]] || fail 'ambiguous definition was accepted'
+absent "$TEST_ROOT/commands.log" 'ip -4 address add'
+pass 'ambiguous overlapping interface definitions fail without touching the network'
+
+reset_case
+run install > /dev/null
+TEST_INTERFACE=ens3
+cat > "$TEST_ROOT/base.yaml" <<'EOF'
+network:
+  version: 2
+  ethernets:
+    eth0:
+      dhcp4: true
+EOF
+expect_failure run add 167.233.190.39
+[[ ! -f "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" ]] || fail 'unknown interface definition was accepted'
+absent "$TEST_ROOT/commands.log" 'ip -4 address add'
+pass 'missing base definition fails instead of creating a competing network profile'
+
+reset_case
 printf '#!/usr/bin/env bash\necho legacy\n' > "$TEST_ROOT/bin/floating-ip"
 cp "$TEST_ROOT/bin/floating-ip" "$TEST_ROOT/legacy.expected"
 run install > /dev/null
 cmp "$TEST_ROOT/legacy.expected" "$TEST_ROOT/bin/floating-ip.backup"
 run add 167.233.190.39 --snat > /dev/null
-cp "$TEST_ROOT/netplan/60-floating-ip.yaml" "$TEST_ROOT/netplan.expected"
+cp "$TEST_ROOT/etc/netplan/60-floating-ip.yaml" "$TEST_ROOT/etc/netplan.expected"
 cp "$TEST_ROOT/state/snat.tsv" "$TEST_ROOT/snat.expected"
 cp "$TEST_ROOT/bin/floating-ip" "$TEST_ROOT/installed.expected"
-sed 's/^VERSION="2.0.0"$/VERSION="2.0.1"/' "$TEST_ROOT/entry.sh" > "$TEST_DOWNLOAD"
-echo 2.0.1 > "$TEST_VERSION_DOWNLOAD"
+sed 's/^VERSION="2.0.1"$/VERSION="2.0.2"/' "$TEST_ROOT/entry.sh" > "$TEST_DOWNLOAD"
+echo 2.0.2 > "$TEST_VERSION_DOWNLOAD"
 run update > /dev/null
-contains "$TEST_ROOT/bin/floating-ip" 'VERSION="2.0.1"'
-[[ $(bash "$TEST_ROOT/bin/floating-ip" version) == 2.0.1 ]] || fail 'version command'
+contains "$TEST_ROOT/bin/floating-ip" 'VERSION="2.0.2"'
+[[ $(bash "$TEST_ROOT/bin/floating-ip" version) == 2.0.2 ]] || fail 'version command'
 cmp "$TEST_ROOT/installed.expected" "$TEST_ROOT/bin/floating-ip.backup"
-cmp "$TEST_ROOT/netplan.expected" "$TEST_ROOT/netplan/60-floating-ip.yaml"
+cmp "$TEST_ROOT/etc/netplan.expected" "$TEST_ROOT/etc/netplan/60-floating-ip.yaml"
 cmp "$TEST_ROOT/snat.expected" "$TEST_ROOT/state/snat.tsv"
 pass 'legacy migration and newer upgrade preserve addresses and SNAT'
 
@@ -296,14 +478,14 @@ rm "$TEST_ROOT/fail-download"
 expect_failure run update
 echo '<html>error</html>' > "$TEST_DOWNLOAD"
 expect_failure run update
-sed 's/^VERSION="2.0.0"$/VERSION="2.1.0"/' "$TEST_ROOT/entry.sh" > "$TEST_DOWNLOAD"
+sed 's/^VERSION="2.0.1"$/VERSION="2.1.0"/' "$TEST_ROOT/entry.sh" > "$TEST_DOWNLOAD"
 echo 'if' >> "$TEST_DOWNLOAD"
 expect_failure run update
 cmp "$TEST_ROOT/installed.expected" "$TEST_ROOT/bin/floating-ip"
 cmp "$TEST_ROOT/backup.expected" "$TEST_ROOT/bin/floating-ip.backup"
 pass 'partial, empty, invalid and syntactically broken downloads leave install intact'
 
-sed 's/^VERSION="2.0.0"$/VERSION="2.1.0"/' "$TEST_ROOT/entry.sh" > "$TEST_DOWNLOAD"
+sed 's/^VERSION="2.0.1"$/VERSION="2.1.0"/' "$TEST_ROOT/entry.sh" > "$TEST_DOWNLOAD"
 echo 2.2.0 > "$TEST_VERSION_DOWNLOAD"
 expect_failure run update
 cmp "$TEST_ROOT/installed.expected" "$TEST_ROOT/bin/floating-ip"

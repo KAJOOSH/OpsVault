@@ -2,17 +2,18 @@
 # OpsVault floating-ip
 set -euo pipefail
 
-VERSION="2.0.0"
+VERSION="2.0.1"
 UPDATE_URL="https://raw.githubusercontent.com/KAJOOSH/OpsVault/refs/heads/main/linux/floating-ip/floating-ip.sh"
 VERSION_URL="https://raw.githubusercontent.com/KAJOOSH/OpsVault/refs/heads/main/linux/floating-ip/VERSION"
 INSTALL_PATH="/usr/local/bin/floating-ip"
 CONFIG="/etc/netplan/60-floating-ip.yaml"
+NETPLAN_ROOT="/"
 STATE_DIR="/etc/floating-ip"
 SNAT_CONFIG="$STATE_DIR/snat.tsv"
 SERVICE_FILE="/etc/systemd/system/floating-ip-snat.service"
 LOCK_FILE="/run/lock/floating-ip.lock"
 CHAIN="OPSVAULT_FLOATING_IP"
-INTERFACE="${FLOATING_IP_INTERFACE:-eth0}"
+INTERFACE="${FLOATING_IP_INTERFACE:-}"
 WORKDIR=""
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -31,7 +32,8 @@ Usage: floating-ip <command>
   snat list                       Show saved mappings and active rules
   snat restore                    Reapply saved mappings (also used at boot)
 
-SOURCE accepts IPv4 or CIDR. FLOATING_IP_INTERFACE defaults to eth0.
+SOURCE accepts IPv4 or CIDR. The outgoing interface is detected automatically.
+Set FLOATING_IP_INTERFACE to override interface detection.
 No command is equivalent to install. Run as root, except help/version.
 EOF
 }
@@ -102,52 +104,172 @@ atomic_copy() {
     fi
 }
 
-update_netplan() {
-    local addresses="$1" ip had_config=false
-    require_commands netplan
-    mkdir -p "$(dirname "$CONFIG")" || return 1
+resolve_interface() {
+    local route
+    require_commands ip
+    if [[ -z "$INTERFACE" ]]; then
+        route=$(ip -4 route get 1.1.1.1) || die "Cannot detect the outgoing interface. Set FLOATING_IP_INTERFACE explicitly."
+        INTERFACE=$(awk '{for (i=1; i<NF; i++) if ($i == "dev") {print $(i+1); exit}}' <<< "$route")
+    fi
+    validate_interface "$INTERFACE"
+    ip link show dev "$INTERFACE" >/dev/null || die "Interface $INTERFACE does not exist."
+}
+
+has_live_ip() {
+    local addresses
+    addresses=$(ip -4 -o address show dev "$INTERFACE") || return 2
+    awk -v cidr="$1/32" '$4 == cidr {found=1} END {exit !found}' <<< "$addresses"
+}
+
+prepare_netplan() {
+    local addresses="$1" target="$2" directory file root="$WORKDIR/netplan-root"
+    require_commands netplan python3
+    for directory in lib etc run; do
+        mkdir -p "$root/$directory/netplan" || return 1
+        for file in "${NETPLAN_ROOT%/}/$directory/netplan/"*.yaml; do
+            [[ -f "$file" ]] || continue
+            [[ "$file" == "$CONFIG" ]] && continue
+            cp -p -- "$file" "$root/$directory/netplan/" || return 1
+        done
+    done
+    # Resolve against the base configuration, excluding our old overlay.
+    netplan get --root-dir "$root" > "$WORKDIR/netplan.base" || return 1
+    ip -j link show dev "$INTERFACE" > "$WORKDIR/link.json" || return 1
+    python3 - "$WORKDIR/netplan.base" "$WORKDIR/link.json" "$CONFIG" \
+        "$INTERFACE" "$addresses" "$target" "$WORKDIR/netplan.next" <<'PY'
+import fnmatch
+import ipaddress
+import json
+import pathlib
+import sys
+
+try:
+    import yaml
+except ImportError:
+    sys.exit("ERROR: python3-yaml is required (normally installed with Netplan).")
+
+base_path, link_path, config_path, interface, addresses_path, target, output = sys.argv[1:]
+try:
+    network = (yaml.safe_load(pathlib.Path(base_path).read_text()) or {}).get("network", {})
+    link = json.loads(pathlib.Path(link_path).read_text())[0]
+    matches = []
+    for identifier, definition in network.get("ethernets", {}).items():
+        match = definition.get("match", {})
+        if match:
+            # Renamed devices can retain a match.name for their original name.
+            name_matches = definition.get("set-name") == interface or fnmatch.fnmatchcase(
+                interface, match.get("name", interface)
+            )
+            mac_matches = match.get("macaddress", link.get("address", "")).lower() == link.get("address", "").lower()
+            if name_matches and mac_matches:
+                if "driver" in match:
+                    raise ValueError("Driver-based matches need manual configuration.")
+                matches.append((identifier, definition))
+        elif identifier == interface:
+            matches.append((identifier, definition))
+    if len(matches) != 1:
+        raise ValueError(f"Expected one existing Ethernet definition for {interface}; found {len(matches)}. No network settings were changed.")
+    identifier, definition = matches[0]
+    for address in definition.get("addresses", []):
+        entries = address if isinstance(address, dict) else [address]
+        if any(str(ipaddress.ip_interface(entry).ip) == target for entry in entries):
+            raise ValueError("The requested IP belongs to the base network configuration; it cannot be managed as a floating IP.")
+    current = pathlib.Path(config_path)
+    if current.exists():
+        content = current.read_text()
+        previous = (yaml.safe_load(content) or {}).get("network", {}).get("ethernets", {})
+        saved_interfaces = [line.split(":", 1)[1].strip() for line in content.splitlines()
+                            if line.startswith("# interface:")]
+        if saved_interfaces:
+            if saved_interfaces != [interface]:
+                raise ValueError("Existing floating IPs use another interface. Set FLOATING_IP_INTERFACE to that interface.")
+        elif len(previous) != 1 or next(iter(previous)) not in (identifier, interface):
+            raise ValueError("The legacy floating IP file uses another interface; inspect it before continuing.")
+    addresses = [str(ipaddress.IPv4Address(line)) + "/32"
+                 for line in pathlib.Path(addresses_path).read_text().splitlines() if line]
+    overlay = {"network": {"version": 2, "ethernets": {identifier: {"addresses": addresses}}}}
+    pathlib.Path(output).write_text(
+        f"# Managed by OpsVault floating-ip\n# interface: {interface}\n"
+        + yaml.safe_dump(overlay, sort_keys=False)
+    )
+except (ValueError, KeyError, IndexError, TypeError, AttributeError, OSError, yaml.YAMLError) as error:
+    sys.exit(f"ERROR: Cannot prepare floating IP configuration: {error}")
+PY
+    [[ $? -eq 0 ]] || return 1
+    if [[ -e "$root/run/netplan/$(basename "$CONFIG")" || -e "$root/lib/netplan/$(basename "$CONFIG")" ]]; then
+        echo "ERROR: Another Netplan file shadows the floating IP file." >&2
+        return 1
+    fi
+    cp -- "$WORKDIR/netplan.next" "$root/etc/netplan/$(basename "$CONFIG")" || return 1
+    # Validate in isolation: never regenerate or apply the host's running network.
+    netplan generate --root-dir "$root"
+}
+
+update_address() {
+    local action="$1" target="$2" had_config=false had_address=false status
+    prepare_netplan "$WORKDIR/addresses" "$target" || return 1
+    if has_live_ip "$target"; then
+        had_address=true
+    else
+        status=$?
+        [[ "$status" -eq 1 ]] || return 1
+    fi
     if [[ -f "$CONFIG" ]]; then
         had_config=true
         cp -p -- "$CONFIG" "$WORKDIR/netplan.previous" || return 1
         cp -p -- "$CONFIG" "$CONFIG.backup.$(date +%Y%m%d-%H%M%S).$$" || return 1
     fi
-    {
-        printf 'network:\n  version: 2\n  renderer: networkd\n  ethernets:\n    %s:\n' "$INTERFACE"
-        if [[ -s "$addresses" ]]; then
-            echo '      addresses:'
-            while IFS= read -r ip; do
-                [[ -z "$ip" ]] || printf '        - %s/32\n' "$ip"
-            done < "$addresses"
-        else
-            echo '      addresses: []'
-        fi
-    } > "$WORKDIR/netplan.next" || return 1
+    mkdir -p "$(dirname "$CONFIG")" || return 1
     atomic_copy "$WORKDIR/netplan.next" "$CONFIG" 600 || return 1
-    if netplan generate && netplan apply; then
-        return 0
+    status=0
+    if [[ "$action" == add ]]; then
+        if [[ "$had_address" == false ]]; then
+            ip -4 address add "$target/32" dev "$INTERFACE" || status=$?
+        fi
+        if [[ "$status" -eq 0 ]]; then
+            has_live_ip "$target" || status=$?
+        fi
+    else
+        if [[ "$had_address" == true ]]; then
+            ip -4 address del "$target/32" dev "$INTERFACE" || status=$?
+        fi
+        if [[ "$status" -eq 0 ]]; then
+            if has_live_ip "$target"; then status=1; else
+                status=$?
+                [[ "$status" -ne 1 ]] || status=0
+            fi
+        fi
     fi
-    echo "Netplan failed; restoring the previous configuration." >&2
+    [[ "$status" -ne 0 ]] || return 0
+    echo "Address change failed; restoring the previous floating IP configuration." >&2
     if [[ "$had_config" == true ]]; then
         atomic_copy "$WORKDIR/netplan.previous" "$CONFIG" 600 || return 1
     else
         rm -f -- "$CONFIG" || return 1
     fi
-    if ! netplan generate || ! netplan apply; then
-        echo "ERROR: Netplan rollback also failed; inspect the network configuration." >&2
+    if [[ "$action" == add && "$had_address" == false ]]; then
+        if has_live_ip "$target"; then
+            ip -4 address del "$target/32" dev "$INTERFACE" || echo "ERROR: Could not undo address addition." >&2
+        fi
+    elif [[ "$action" == remove && "$had_address" == true ]]; then
+        if ! has_live_ip "$target"; then
+            ip -4 address add "$target/32" dev "$INTERFACE" || echo "ERROR: Could not restore the floating address." >&2
+        fi
     fi
     return 1
 }
 
 add_ip() {
-    local ip="$1"
+    local ip="$1" route source
     validate_ip "$ip"
-    if has_ip "$ip"; then
-        echo "IP $ip is already configured."
-        return 0
+    if ! has_ip "$ip"; then
+        route=$(ip -4 route get 1.1.1.1 oif "$INTERFACE") || return 1
+        source=$(awk '{for (i=1; i<NF; i++) if ($i == "src") {print $(i+1); exit}}' <<< "$route")
+        [[ "$source" != "$ip" ]] || die "The main IPv4 cannot be added as a floating IP."
     fi
     { get_ips; echo "$ip"; } | sort -Vu > "$WORKDIR/addresses"
-    update_netplan "$WORKDIR/addresses"
-    echo "Added $ip/32 on $INTERFACE."
+    update_address add "$ip"
+    echo "Configured $ip/32 on $INTERFACE."
 }
 
 require_snat_commands() { require_commands iptables iptables-restore; }
@@ -262,7 +384,7 @@ remove_ip() {
     local ip="$1" removed_snat=false
     validate_ip "$ip"
     if has_ip "$ip"; then
-        require_commands netplan
+        require_commands netplan python3 ip
     fi
     # Remove dependent SNAT rules before removing the address.
     if [[ -f "$SNAT_CONFIG" ]] && awk -v ip="$ip" '$2 == ip {found=1} END {exit !found}' "$SNAT_CONFIG"; then
@@ -276,7 +398,7 @@ remove_ip() {
         return 0
     fi
     get_ips | awk -v ip="$ip" '$0 != ip' > "$WORKDIR/addresses"
-    if update_netplan "$WORKDIR/addresses"; then
+    if update_address remove "$ip"; then
         echo "Removed $ip/32 and its SNAT mappings."
     else
         if [[ "$removed_snat" == true ]]; then
@@ -347,7 +469,7 @@ main() {
     esac
     [[ $EUID -eq 0 ]] || die "Run this script as root."
     umask 077
-    validate_interface "$INTERFACE"
+    [[ -z "$INTERFACE" ]] || validate_interface "$INTERFACE"
     require_commands flock
     mkdir -p "$(dirname "$LOCK_FILE")"
     exec 9> "$LOCK_FILE"
@@ -370,6 +492,7 @@ main() {
         add)
             [[ $# -eq 2 || ( $# -eq 3 && "$3" == --snat ) ]] || { usage; exit 1; }
             validate_ip "$2"
+            resolve_interface
             if [[ $# -eq 3 ]]; then
                 require_commands netplan
                 require_snat_commands
@@ -380,18 +503,20 @@ main() {
             add_ip "$2"
             [[ $# -ne 3 ]] || snat_add "$2" "$source"
             ;;
-        remove) [[ $# -eq 2 ]] || { usage; exit 1; }; remove_ip "$2" ;;
+        remove) [[ $# -eq 2 ]] || { usage; exit 1; }; resolve_interface; remove_ip "$2" ;;
         list) [[ $# -eq 1 ]] || { usage; exit 1; }; echo 'Floating IPs:'; get_ips ;;
         snat)
             case "${2:-}" in
                 add)
                     [[ $# -eq 3 || $# -eq 4 ]] || { usage; exit 1; }
+                    resolve_interface
                     source="${4:-}"
                     [[ -n "$source" ]] || source=$(detect_main_ip)
                     snat_add "$3" "$source"
                     ;;
                 remove)
                     [[ $# -eq 2 || $# -eq 3 ]] || { usage; exit 1; }
+                    resolve_interface
                     source="${3:-}"
                     [[ -n "$source" ]] || source=$(detect_main_ip)
                     snat_remove "$source"
