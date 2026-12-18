@@ -81,6 +81,51 @@ address=192.0.2.10/24
 gateway=0.0.0.0
 expect_failure 'Gateway must be a unicast IPv4 address' write_static_config
 
+# Only DHCP evidence for the selected IPv4 uplink selects DHCP automatically.
+dhcp_from_ip_state '2: eth0 inet 192.0.2.10/24 scope global dynamic eth0' 'default via 192.0.2.1 dev eth0'
+dhcp_from_ip_state '2: eth0 inet 192.0.2.10/24 scope global eth0' 'default via 192.0.2.1 dev eth0 proto dhcp'
+if dhcp_from_ip_state '2: eth0 inet 192.0.2.10/24 scope global eth0' 'default via 192.0.2.1 dev eth0 proto static'; then
+    printf 'A manually configured IP was incorrectly classified as DHCP.\n' >&2
+    exit 1
+fi
+
+nic_count=1
+address=192.0.2.10/24
+gateway=192.0.2.1
+write_dhcp_config >/dev/null
+[[ "$dhcp_needs_provisioning" == 0 ]]
+grep -Fq 'mac-address="52:54:00:AB:CD:EF"' "$workdir/network.rsc"
+grep -Fq 'add-default-route=yes use-peer-dns=yes dhcp-options=hostname,clientid disabled=no' "$workdir/network.rsc"
+address=192.0.2.10/32
+gateway=203.0.113.1
+write_dhcp_config >/dev/null
+[[ "$dhcp_needs_provisioning" == 1 ]]
+grep -Fq 'network=$"gateway-address"' "$workdir/network.rsc"
+address=192.0.2.10/24
+gateway=192.0.2.1
+dhcp_client_id=ff0011223300020000abcd
+write_dhcp_config >/dev/null
+[[ "$dhcp_needs_provisioning" == 1 ]]
+grep -Fq 'code=61 value=0xff0011223300020000abcd' "$workdir/network.rsc"
+grep -Fq 'dhcp-options=hostname,opsvault-clientid' "$workdir/network.rsc"
+dhcp_client_id=
+
+# Live mode must never accept a disk different from the active Linux root disk.
+(
+    disk=/dev/other
+    disk_for_mount() { printf '%s\n' /dev/opsvault-test; }
+    select_disk() { :; }
+    expect_failure 'must replace the current Linux root disk' select_live_disk
+)
+
+# Parse the embedded early-userspace script as POSIX shell and ensure its
+# check-only guard comes before the only destructive operations.
+write_ram_init > "$workdir/ram-init"
+sh -n "$workdir/ram-init"
+guard_line=$(grep -n 'if \[ "$check_only" = 1 \]' "$workdir/ram-init" | cut -d: -f1)
+write_line=$(grep -n 'wipefs --all' "$workdir/ram-init" | cut -d: -f1)
+(( guard_line < write_line ))
+
 # A bad or substituted download must fail before any disk write.
 image_suffix=
 fetch() {
@@ -101,13 +146,40 @@ expect_failure 'SHA-256 mismatch' download_image
     check_platform() { firmware=BIOS; image_suffix=; }
     select_disk() { :; }
     ip() { :; }
+    losetup() { die 'losetup must not run in mocked check mode'; }
+    mount() { die 'mount must not run in mocked check mode'; }
+    umount() { :; }
     wipefs() { die 'wipefs must not run in check mode'; }
     dd() { die 'dd must not run in check mode'; }
-    detect_network() { :; }
+    detect_network() { mac=52:54:00:ab:cd:ef; nic_count=1; }
     download_image() { :; }
+    prepare_network_image() { :; }
     address=
     gateway=
     main --check --dhcp
+)
+
+(
+    check_platform() { firmware=BIOS; image_suffix=; }
+    select_live_disk() { :; }
+    findmnt() { :; }
+    ip() { :; }
+    losetup() { die 'losetup must not run in mocked check mode'; }
+    mount() { die 'mount must not run in mocked check mode'; }
+    umount() { :; }
+    wipefs() { die 'wipefs must not run in Linux live mode'; }
+    dd() { die 'dd must not write the mounted disk'; }
+    systemctl() { die 'check mode must not reboot Linux'; }
+    detect_network() { mac=52:54:00:ab:cd:ef; nic_count=1; }
+    download_image() { :; }
+    prepare_network_image() { :; }
+    prepare_live_installer() { touch "$test_dir/ram-prepared"; }
+    load_live_installer() { [[ -f "$test_dir/ram-prepared" ]]; touch "$test_dir/kernel-loaded"; }
+    unload_live_installer() { [[ -f "$test_dir/kernel-loaded" ]]; rm "$test_dir/kernel-loaded"; }
+    address=
+    gateway=
+    main --live --check --dhcp
+    [[ -f "$test_dir/ram-prepared" && ! -e "$test_dir/kernel-loaded" ]]
 )
 
 printf 'CHR installer regression tests passed.\n'
