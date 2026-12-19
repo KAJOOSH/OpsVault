@@ -304,28 +304,28 @@ write_static_config() {
     elif (( (ip_number & mask) != (gateway_number & mask) )); then
         gateway_route=$(cat <<EOF
     :if ([:len [/ip/route/find where dst-address="$gateway/32" gateway=\$wan dynamic=no]] = 0) do={
-        /ip/route/add dst-address=$gateway/32 gateway=\$wan scope=10
-    }
+        /ip/route/add dst-address=$gateway/32 gateway=\$wan scope=10;
+    };
 EOF
 )
     fi
     if [[ -n "${dns_servers:-}" ]]; then
-        dns_command="    /ip/dns/set servers=$dns_servers"
+        dns_command="    /ip/dns/set servers=$dns_servers;"
     fi
 
     cat > "$workdir/network.rsc" <<EOF
 {
-    :local wanIds [/interface/ethernet/find where mac-address="${mac^^}"]
-    :if ([:len \$wanIds] != 1) do={ :error "WAN MAC not found; check /interface/ethernet/print" }
-    :local wan [/interface/ethernet/get \$wanIds name]
-    /ip/dhcp-client/disable [find]
+    :local wanIds [/interface/ethernet/find where mac-address="${mac^^}"];
+    :if ([:len \$wanIds] != 1) do={ :error "WAN MAC not found; check /interface/ethernet/print"; };
+    :local wan [/interface/ethernet/get \$wanIds name];
+    /ip/dhcp-client/disable [find];
     :if ([:len [/ip/address/find where interface=\$wan address="$address" dynamic=no]] = 0) do={
-        /ip/address/add $address_options interface=\$wan
-    }
+        /ip/address/add $address_options interface=\$wan;
+    };
 $gateway_route
     :if ([:len [/ip/route/find where dst-address="0.0.0.0/0" gateway="$gateway" dynamic=no]] = 0) do={
-        /ip/route/add dst-address=0.0.0.0/0 gateway=$gateway
-    }
+        /ip/route/add dst-address=0.0.0.0/0 gateway=$gateway;
+    };
 $dns_command
 }
 EOF
@@ -347,10 +347,10 @@ write_dhcp_config() {
         dhcp_options=hostname,opsvault-clientid
         client_id_config=$(cat <<EOF
     :if ([:len [/ip/dhcp-client/option/find where name="opsvault-clientid"]] = 0) do={
-        /ip/dhcp-client/option/add name=opsvault-clientid code=61 value=0x$dhcp_client_id
+        /ip/dhcp-client/option/add name=opsvault-clientid code=61 value=0x$dhcp_client_id;
     } else={
-        /ip/dhcp-client/option/set [find where name="opsvault-clientid"] value=0x$dhcp_client_id
-    }
+        /ip/dhcp-client/option/set [find where name="opsvault-clientid"] value=0x$dhcp_client_id;
+    };
 EOF
 )
     fi
@@ -363,18 +363,18 @@ EOF
                 dhcp_needs_provisioning=1
                 lease_script=$(cat <<'EOF'
  script={
-        :local old [/ip/address/find where comment="OpsVault DHCP gateway"]
+        :local old [/ip/address/find where comment="OpsVault DHCP gateway"];
         :if ($bound = 1) do={
-            :local leased ($"lease-address" . "/32")
+            :local leased ($"lease-address" . "/32");
             :if ([:len $old] = 1) do={
-                /ip/address/set $old address=$leased network=$"gateway-address" interface=$interface
+                /ip/address/set $old address=$leased network=$"gateway-address" interface=$interface;
             } else={
-                :if ([:len $old] > 0) do={ /ip/address/remove $old }
-                /ip/address/add address=$leased network=$"gateway-address" interface=$interface comment="OpsVault DHCP gateway"
-            }
+                :if ([:len $old] > 0) do={ /ip/address/remove $old; };
+                /ip/address/add address=$leased network=$"gateway-address" interface=$interface comment="OpsVault DHCP gateway";
+            };
         } else={
-            :if ([:len $old] > 0) do={ /ip/address/remove $old }
-        }
+            :if ([:len $old] > 0) do={ /ip/address/remove $old; };
+        };
     }
 EOF
 )
@@ -384,19 +384,55 @@ EOF
 
     cat > "$workdir/network.rsc" <<EOF
 {
-    :local wanIds [/interface/ethernet/find where mac-address="${mac^^}"]
-    :if ([:len \$wanIds] != 1) do={ :error "WAN MAC not found; check /interface/ethernet/print" }
-    :local wan [/interface/ethernet/get \$wanIds name]
-    /ip/dhcp-client/disable [find]
+    :local wanIds [/interface/ethernet/find where mac-address="${mac^^}"];
+    :if ([:len \$wanIds] != 1) do={ :error "WAN MAC not found; check /interface/ethernet/print"; };
+    :local wan [/interface/ethernet/get \$wanIds name];
+    /ip/dhcp-client/disable [find];
 $client_id_config
     :if ([:len [/ip/dhcp-client/find where interface=\$wan]] = 0) do={
-        /ip/dhcp-client/add interface=\$wan disabled=yes
-    }
-    /ip/dhcp-client/set [find where interface=\$wan] add-default-route=yes use-peer-dns=yes dhcp-options=$dhcp_options disabled=no$lease_script
+        /ip/dhcp-client/add interface=\$wan disabled=yes;
+    };
+    /ip/dhcp-client/set [find where interface=\$wan] add-default-route=yes use-peer-dns=yes dhcp-options=$dhcp_options disabled=no$lease_script;
 }
 EOF
     printf '\nDHCP RouterOS configuration for the detected uplink:\n\n'
     cat "$workdir/network.rsc"
+}
+
+remember_boot_area() {
+    local offset start sectors active_count=0 hash
+    local -a entry
+
+    [[ $(od -An -tx1 -j510 -N2 "$image" | tr -d '[:space:]') == 55aa ]] || die 'CHR image has no valid boot-sector signature.'
+    boot_area_bytes=4096
+
+    if [[ "$firmware" == BIOS ]]; then
+        if cmp -s -n 440 "$image" /dev/zero; then
+            die 'CHR image has no BIOS bootstrap code.'
+        fi
+        for offset in 446 462 478 494; do
+            read -r -a entry <<< "$(od -An -tu1 -j "$offset" -N16 "$image")"
+            [[ ${#entry[@]} == 16 ]] || die 'Invalid BIOS partition table in the CHR image.'
+            [[ ${entry[0]} == 128 ]] || continue
+            start=$((entry[8] + (entry[9] << 8) + (entry[10] << 16) + (entry[11] << 24)))
+            sectors=$((entry[12] + (entry[13] << 8) + (entry[14] << 16) + (entry[15] << 24)))
+            (( entry[4] > 0 && entry[4] != 238 && start > 0 && sectors > 0 && (start + sectors) * 512 <= image_size )) || die 'Invalid active BIOS boot partition in the CHR image.'
+            [[ $(od -An -tx1 -j "$((start * 512 + 510))" -N2 "$image" | tr -d '[:space:]') == 55aa ]] || die 'CHR BIOS boot partition has no boot-sector signature.'
+            boot_area_bytes=$(((start + sectors) * 512))
+            active_count=$((active_count + 1))
+        done
+        (( active_count == 1 )) || die 'CHR image must contain exactly one active BIOS boot partition.'
+        printf 'Verified BIOS bootstrap, active boot partition and both boot signatures.\n'
+    fi
+
+    hash=$(head -c "$boot_area_bytes" "$image" | sha256sum)
+    boot_area_hash=${hash%% *}
+}
+
+verify_prepared_boot_area() {
+    local hash
+    hash=$(head -c "$boot_area_bytes" "$image" | sha256sum)
+    [[ "${hash%% *}" == "$boot_area_hash" ]] || die 'The official CHR boot area changed during image preparation. Installation stopped before writing a disk.'
 }
 
 download_image() {
@@ -423,9 +459,19 @@ download_image() {
     unzip -p "$archive" "$image_name" > "$image" || die 'Cannot extract the CHR raw image.'
     image_size=$(stat -c %s "$image")
     (( image_size >= 128 * 1024 * 1024 && image_size % 512 == 0 )) || die 'Unexpected CHR raw image size.'
-    [[ $(od -An -tx1 -j510 -N2 "$image" | tr -d '[:space:]') == 55aa ]] || die 'CHR image has no valid boot-sector signature.'
     (( $(blockdev --getsize64 "$disk") >= image_size )) || die 'Target disk is smaller than the CHR image.'
+    remember_boot_area
     printf 'Official SHA-256, ZIP and raw image verified.\n'
+}
+
+write_firstboot_config() {
+    printf '/user/set [find where name="admin"] password="%s"\n' "$admin_password"
+    printf '/ip/service/set [find where name="ssh"] disabled=no\n'
+    printf '/ip/service/set [find where name="winbox"] disabled=no\n'
+    # CHR autorun executes individual lines. Keep variables and every command
+    # of the network block in one RouterOS script expression.
+    tr '\n' ' ' < "$workdir/network.rsc"
+    printf '\n'
 }
 
 prepare_network_image() {
@@ -447,12 +493,7 @@ prepare_network_image() {
         password_hex=$(od -An -N16 -tx1 /dev/urandom | tr -d '[:space:]')
         [[ "$password_hex" =~ ^[[:xdigit:]]{32}$ ]] || die 'Could not generate an initial RouterOS password.'
         admin_password="A!$password_hex"
-        {
-            printf '/user/set [find where name="admin"] password="%s"\n' "$admin_password"
-            printf '/ip/service/set [find where name="ssh"] disabled=no\n'
-            printf '/ip/service/set [find where name="winbox"] disabled=no\n'
-            cat "$workdir/network.rsc"
-        } > "$workdir/firstboot.rsc"
+        write_firstboot_config > "$workdir/firstboot.rsc"
         mount -o remount,rw,nosuid,nodev,noexec "$mountpoint"
         cat "$workdir/firstboot.rsc" > "$autorun"
         cmp "$workdir/firstboot.rsc" "$autorun" || die 'Network configuration could not be saved.'
@@ -474,6 +515,43 @@ prepare_network_image() {
             die 'This image has no available first-boot network script. Automatic WAN configuration is unavailable; use --console-network only if you can configure it via the VPS console.'
         fi
     fi
+}
+
+# Used by both Rescue Mode and the RAM installer. Its syntax is also valid in
+# BusyBox sh, where the generated initramfs executes it.
+write_verified_disk() {
+    local source=$1 destination=$2 size=$3 destination_size=$4 scratch=$5
+    local expected actual spare_sectors tail_sectors tail_start prefix=${disk_tool_prefix:-}
+
+    [ "$destination_size" -ge "$size" ] || return 1
+    expected=$("${prefix}sha256sum" "$source") || return 1
+    expected=${expected%% *}
+
+    # Keep sector zero intact until the image write itself replaces it. Wiping
+    # the old partition table first leaves a non-bootable disk if interrupted.
+    "${prefix}dd" if="$source" of="$destination" bs=4M oflag=direct conv=notrunc,fsync status=progress || return 1
+
+    # Clear stale backup GPT/RAID signatures at the end of a larger disk,
+    # without erasing any of the new image or its MBR.
+    spare_sectors=$(((destination_size - size) / 512))
+    if [ "$spare_sectors" -gt 0 ]; then
+        tail_sectors=$spare_sectors
+        if [ "$tail_sectors" -gt 2048 ]; then
+            tail_sectors=2048
+        fi
+        tail_start=$((destination_size / 512 - tail_sectors))
+        "${prefix}dd" if=/dev/zero of="$destination" bs=512 seek="$tail_start" count="$tail_sectors" conv=notrunc,fsync status=none || return 1
+    fi
+
+    "${prefix}blockdev" --flushbufs "$destination" || return 1
+    "${prefix}dd" if="$destination" of="$scratch" bs=4096 count=1 iflag=direct status=none || return 1
+    "${prefix}cmp" -n 4096 "$source" "$scratch" || { printf 'Uncached boot-block verification failed.\n' >&2; return 1; }
+    actual=$("${prefix}dd" if="$destination" bs=4M iflag=direct,count_bytes count="$size" status=none | "${prefix}sha256sum") || return 1
+    if [ "${actual%% *}" != "$expected" ]; then
+        printf 'Uncached full-image SHA-256 verification failed.\n' >&2
+        return 1
+    fi
+    printf 'Verified boot block and complete image using uncached disk reads.\n'
 }
 
 copy_ram_binary() {
@@ -533,11 +611,18 @@ copy_disk_modules() {
 write_ram_init() {
     cat <<'EOF'
 #!/bin/busybox sh
-set -eu
+set -euo pipefail
 export PATH=/bin
 export LC_ALL=C
 bb=/bin/busybox
+# BusyBox standalone shells can prefer built-in applets over PATH. Call the
+# copied GNU/coreutils and util-linux binaries by absolute path in RAM.
+disk_tool_prefix=/bin/
 dirty=0
+
+EOF
+    declare -f write_verified_disk
+    cat <<'EOF'
 
 abort() {
     trap - EXIT
@@ -555,8 +640,8 @@ abort() {
 }
 
 disk_fingerprint() {
-    dd if="$1" of=/disk-header bs=512 count=34 status=none || return 1
-    result=$(sha256sum /disk-header) || return 1
+    /bin/dd if="$1" of=/disk-header bs=512 count=34 status=none || return 1
+    result=$(/bin/sha256sum /disk-header) || return 1
     printf '%s\n' "${result%% *}"
 }
 
@@ -568,9 +653,9 @@ find_target() {
         [ ! -e "$sysdisk/partition" ] || continue
         candidate="/dev/${sysdisk##*/}"
         [ -b "$candidate" ] || continue
-        [ "$(blockdev --getsize64 "$candidate" 2>/dev/null)" = "$target_size" ] || continue
-        [ "$(blockdev --getss "$candidate" 2>/dev/null)" = 512 ] || continue
-        [ "$(blockdev --getro "$candidate" 2>/dev/null)" = 0 ] || continue
+        [ "$(/bin/blockdev --getsize64 "$candidate" 2>/dev/null)" = "$target_size" ] || continue
+        [ "$(/bin/blockdev --getss "$candidate" 2>/dev/null)" = 512 ] || continue
+        [ "$(/bin/blockdev --getro "$candidate" 2>/dev/null)" = 0 ] || continue
         [ "$(disk_fingerprint "$candidate" 2>/dev/null)" = "$target_hash" ] || continue
         target=$candidate
         matches=$((matches + 1))
@@ -586,11 +671,11 @@ main() {
     "$bb" mount -t sysfs sysfs /sys
     echo 'OpsVault CHR RAM installer started. The previous Linux disk is not mounted.'
     . /manifest
-    printf '%s  /chr.img\n' "$image_hash" | sha256sum -c - || abort 'The buffered CHR image is damaged.'
+    printf '%s  /chr.img\n' "$image_hash" | /bin/sha256sum -c - || abort 'The buffered CHR image is damaged.'
 
     while read -r module; do
         [ -n "$module" ] || continue
-        modprobe "$module" || abort "Cannot load storage driver $module."
+        /bin/modprobe "$module" || abort "Cannot load storage driver $module."
     done < /disk-modules
 
     attempt=0
@@ -620,14 +705,17 @@ main() {
     if [ "$check_only" = 1 ]; then
         abort 'Check-only RAM installer reached the verified disk; no disk writes are allowed.'
     fi
+    /bin/dd if=/dev/zero of=/dev/null count=0 status=progress 2>/dev/null || abort 'The staged dd executable does not support GNU write options.'
+    /bin/dd if="$target" of=/dev/null bs=4096 count=1 iflag=direct status=none || abort 'Cannot read the target disk without cache.'
     echo "Writing verified CHR $version to $target..."
     dirty=1
-    wipefs --all "$target" || abort 'Could not clear previous disk signatures.'
-    dd if=/chr.img of="$target" bs=4M conv=fsync status=progress || abort 'Writing CHR failed.'
-    blockdev --flushbufs "$target" || abort 'Could not flush target disk buffers.'
-    cmp -n "$image_size" /chr.img "$target" || abort 'Disk read-back verification failed.'
+    if ! write_verified_disk /chr.img "$target" "$image_size" "$target_size" /boot-readback; then
+        echo 'Retrying the complete image write after a write or verification error...'
+        write_verified_disk /chr.img "$target" "$image_size" "$target_size" /boot-readback || abort 'Disk write or read-back verification failed twice.'
+    fi
     "$bb" sync
     echo "CHR $version verified byte-for-byte. Rebooting into MikroTik CHR."
+    "$bb" sleep 5
     trap - EXIT
     "$bb" reboot -f || abort 'Automatic reboot failed; reboot the VPS from its panel.'
     while :; do "$bb" sleep 60; done
@@ -642,7 +730,7 @@ prepare_live_installer() {
     local -a running_args
 
     [[ -d /run/systemd/system ]] || die 'Live mode requires a systemd-based Linux installation.'
-    for cmd in kexec cpio gzip busybox modprobe depmod ldd mknod find install systemctl; do
+    for cmd in kexec cpio gzip busybox modprobe depmod ldd mknod find install systemctl chroot; do
         command -v "$cmd" >/dev/null || die "Missing live-mode command: $cmd. Install kexec-tools, cpio, busybox, kmod and gzip."
     done
     [[ -r /sys/kernel/kexec_loaded && $(cat /sys/kernel/kexec_loaded) == 0 ]] || die 'A kernel is already staged or kexec is unavailable.'
@@ -667,8 +755,13 @@ prepare_live_installer() {
     for applet in sh mount cat sleep sync reboot readlink awk; do
         grep -Fxq "$applet" <<< "$applets" || die "BusyBox lacks the $applet applet."
     done
-    for cmd in busybox dd cmp sha256sum wipefs blockdev modprobe; do
+    for cmd in busybox dd cmp sha256sum blockdev modprobe; do
         copy_ram_binary "$cmd"
+    done
+    # Verify the copied programs and their loader/libraries before staging a
+    # reboot. Absolute paths avoid BusyBox standalone applet substitution.
+    for cmd in dd cmp sha256sum blockdev modprobe; do
+        chroot "$ramroot" "/bin/$cmd" --version >/dev/null || die "The staged $cmd executable cannot run."
     done
     copy_disk_modules
     write_ram_init > "$ramroot/init"
@@ -746,7 +839,7 @@ main() {
     fi
 
     check_platform
-    for cmd in curl unzip sha256sum lsblk blockdev wipefs ip cmp dd stat awk od readlink losetup mount umount; do
+    for cmd in curl unzip sha256sum lsblk blockdev ip cmp dd stat awk od readlink losetup mount umount head; do
         command -v "$cmd" >/dev/null || die "Missing command: $cmd. Install curl, unzip, util-linux, iproute2 and coreutils."
     done
     if [[ "$install_mode" == live ]]; then
@@ -772,6 +865,7 @@ main() {
 
     download_image
     prepare_network_image
+    verify_prepared_boot_area
     if [[ "$install_mode" == live ]]; then
         prepare_live_installer
     else
@@ -810,11 +904,12 @@ main() {
     fi
 
     check_inactive_disk
-    printf '\nRemoving old disk signatures and writing CHR %s...\n' "$version"
-    wipefs --all "$disk"
-    dd if="$image" of="$disk" bs=4M conv=fsync status=progress
-    blockdev --flushbufs "$disk"
-    cmp -n "$image_size" "$image" "$disk" || die 'Disk read-back verification failed. Stay in Rescue Mode and do not reboot.'
+    dd if="$disk" of=/dev/null bs=4096 count=1 iflag=direct status=none || die 'Cannot read the target disk without cache.'
+    printf '\nWriting CHR %s...\n' "$version"
+    if ! write_verified_disk "$image" "$disk" "$image_size" "$(blockdev --getsize64 "$disk")" "$workdir/boot-readback"; then
+        printf 'Retrying the complete image write after a write or verification error...\n'
+        write_verified_disk "$image" "$disk" "$image_size" "$(blockdev --getsize64 "$disk")" "$workdir/boot-readback" || die 'Disk write or read-back verification failed twice. Stay in Rescue Mode and do not reboot.'
+    fi
     sync
 
     printf '\nCHR %s was written and verified byte-for-byte on %s.\n' "$version" "$disk"

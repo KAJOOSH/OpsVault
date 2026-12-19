@@ -64,6 +64,14 @@ write_static_config >/dev/null
 grep -Fq 'address=192.0.2.10/24 interface=$wan' "$workdir/network.rsc"
 grep -Fq 'mac-address="52:54:00:AB:CD:EF"' "$workdir/network.rsc"
 grep -Fq '/ip/dns/set servers=192.0.2.53' "$workdir/network.rsc"
+# CHR parses autorun.scr one line at a time. Preserve the variable scope of
+# the complete network expression and include explicit statement separators.
+(
+    admin_password='test-only-password'
+    write_firstboot_config > "$workdir/firstboot-test.rsc"
+    [[ $(wc -l < "$workdir/firstboot-test.rsc") -eq 4 ]]
+    grep -Eq '^\{.*:local wanIds .*;.*:local wan .*;.*ip/dhcp-client/disable \[find\];.*address=192\.0\.2\.10/24.*;.*ip/dns/set servers=192\.0\.2\.53;.*\} *$' "$workdir/firstboot-test.rsc"
+)
 
 address=192.0.2.10/32
 gateway=203.0.113.1
@@ -123,8 +131,32 @@ dhcp_client_id=
 write_ram_init > "$workdir/ram-init"
 sh -n "$workdir/ram-init"
 guard_line=$(grep -n 'if \[ "$check_only" = 1 \]' "$workdir/ram-init" | cut -d: -f1)
-write_line=$(grep -n 'wipefs --all' "$workdir/ram-init" | cut -d: -f1)
+write_line=$(grep -n 'if ! write_verified_disk /chr.img' "$workdir/ram-init" | cut -d: -f1)
 (( guard_line < write_line ))
+grep -Fq 'disk_tool_prefix=/bin/' "$workdir/ram-init"
+grep -Fq '/bin/dd if="$target"' "$workdir/ram-init"
+if grep -Fq 'wipefs --all' "$workdir/ram-init"; then
+    printf 'The RAM installer erased the MBR before writing the image.\n' >&2
+    exit 1
+fi
+
+# BIOS requires bootstrap code, one active partition, and the 55aa signature
+# on both the MBR and the partition boot sector. Provisioning must preserve it.
+firmware=BIOS
+image="$workdir/boot-fixture.img"
+image_size=4096
+dd if=/dev/zero of="$image" bs=4096 count=1 status=none
+printf '\372' | dd of="$image" bs=1 seek=0 conv=notrunc status=none
+printf '\200\000\000\000\203\000\000\000\001\000\000\000\002\000\000\000' | dd of="$image" bs=1 seek=446 conv=notrunc status=none
+printf '\125\252' | dd of="$image" bs=1 seek=510 conv=notrunc status=none
+printf '\125\252' | dd of="$image" bs=1 seek=1022 conv=notrunc status=none
+remember_boot_area
+verify_prepared_boot_area
+printf '\001' | dd of="$image" bs=1 seek=2048 conv=notrunc status=none
+verify_prepared_boot_area
+printf '\000\000' | dd of="$image" bs=1 seek=510 conv=notrunc status=none
+expect_failure 'boot area changed' verify_prepared_boot_area
+expect_failure 'no valid boot-sector signature' remember_boot_area
 
 # A bad or substituted download must fail before any disk write.
 image_suffix=
@@ -154,6 +186,7 @@ expect_failure 'SHA-256 mismatch' download_image
     detect_network() { mac=52:54:00:ab:cd:ef; nic_count=1; }
     download_image() { :; }
     prepare_network_image() { :; }
+    verify_prepared_boot_area() { :; }
     address=
     gateway=
     main --check --dhcp
@@ -173,6 +206,7 @@ expect_failure 'SHA-256 mismatch' download_image
     detect_network() { mac=52:54:00:ab:cd:ef; nic_count=1; }
     download_image() { :; }
     prepare_network_image() { :; }
+    verify_prepared_boot_area() { :; }
     prepare_live_installer() { touch "$test_dir/ram-prepared"; }
     load_live_installer() { [[ -f "$test_dir/ram-prepared" ]]; touch "$test_dir/kernel-loaded"; }
     unload_live_installer() { [[ -f "$test_dir/kernel-loaded" ]]; rm "$test_dir/kernel-loaded"; }
@@ -198,13 +232,14 @@ for mode in rescue live; do
         detect_network() { mac=52:54:00:ab:cd:ef; nic_count=1; }
         download_image() { version=7.25.3; image="$workdir/mock.img"; image_size=128; }
         prepare_network_image() { :; }
+        verify_prepared_boot_area() { :; }
         prepare_live_installer() { :; }
         load_live_installer() { touch "$test_dir/live-loaded"; }
         systemctl() { [[ "$*" == kexec && -f "$test_dir/live-loaded" ]] || die 'Invalid reboot'; touch "$test_dir/live-reboot"; }
-        wipefs() { [[ "$mode" == rescue && "$*" == '--all /dev/opsvault-test' ]] || die 'Invalid wipe'; touch "$test_dir/rescue-wipe"; }
-        dd() { [[ "$mode" == rescue && -f "$test_dir/rescue-wipe" ]] || die 'Invalid write'; touch "$test_dir/rescue-write"; }
-        blockdev() { [[ "$*" == '--flushbufs /dev/opsvault-test' && -f "$test_dir/rescue-write" ]]; }
-        cmp() { [[ -f "$test_dir/rescue-write" ]] || die 'Missing write'; touch "$test_dir/rescue-verified"; }
+        wipefs() { die 'The MBR must not be erased before installation'; }
+        dd() { [[ "$mode" == rescue && "$*" == 'if=/dev/opsvault-test of=/dev/null bs=4096 count=1 iflag=direct status=none' ]] || die 'Invalid direct read'; touch "$test_dir/rescue-read"; }
+        blockdev() { [[ "$*" == '--getsize64 /dev/opsvault-test' ]] || die 'Invalid size check'; printf '%s\n' 2147483648; }
+        write_verified_disk() { [[ "$mode" == rescue && -f "$test_dir/rescue-read" ]] || die 'Missing preflight read'; touch "$test_dir/rescue-verified"; }
         sync() { :; }
         address=
         gateway=
