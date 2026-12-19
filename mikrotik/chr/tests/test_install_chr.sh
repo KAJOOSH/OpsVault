@@ -182,4 +182,39 @@ expect_failure 'SHA-256 mismatch' download_image
     [[ -f "$test_dir/ram-prepared" && ! -e "$test_dir/kernel-loaded" ]]
 )
 
+# Both installation modes must reach their respective handoffs without a tty
+# or input. All destructive operations are mocked.
+for mode in rescue live; do
+    (
+        check_platform() { firmware=BIOS; image_suffix=; }
+        select_disk() { disk=/dev/opsvault-test; }
+        select_live_disk() { select_disk; }
+        check_inactive_disk() { :; }
+        findmnt() { :; }
+        ip() { :; }
+        losetup() { die 'Unexpected loop setup'; }
+        mount() { die 'Unexpected mount'; }
+        umount() { :; }
+        detect_network() { mac=52:54:00:ab:cd:ef; nic_count=1; }
+        download_image() { version=7.25.3; image="$workdir/mock.img"; image_size=128; }
+        prepare_network_image() { :; }
+        prepare_live_installer() { :; }
+        load_live_installer() { touch "$test_dir/live-loaded"; }
+        systemctl() { [[ "$*" == kexec && -f "$test_dir/live-loaded" ]] || die 'Invalid reboot'; touch "$test_dir/live-reboot"; }
+        wipefs() { [[ "$mode" == rescue && "$*" == '--all /dev/opsvault-test' ]] || die 'Invalid wipe'; touch "$test_dir/rescue-wipe"; }
+        dd() { [[ "$mode" == rescue && -f "$test_dir/rescue-wipe" ]] || die 'Invalid write'; touch "$test_dir/rescue-write"; }
+        blockdev() { [[ "$*" == '--flushbufs /dev/opsvault-test' && -f "$test_dir/rescue-write" ]]; }
+        cmp() { [[ -f "$test_dir/rescue-write" ]] || die 'Missing write'; touch "$test_dir/rescue-verified"; }
+        sync() { :; }
+        address=
+        gateway=
+        main "--$mode" --dhcp </dev/null
+        if [[ "$mode" == live ]]; then
+            [[ -f "$test_dir/live-reboot" ]]
+        else
+            [[ -f "$test_dir/rescue-verified" ]]
+        fi
+    )
+done
+
 printf 'CHR installer regression tests passed.\n'

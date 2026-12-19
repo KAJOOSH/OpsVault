@@ -39,7 +39,8 @@ Install the latest stable MikroTik CHR using either Rescue Mode or a RAM-only ke
   --gateway   Override the detected IPv4 gateway (requires --static).
   --console-network  Allow manual console setup if the image cannot be provisioned.
 
-Installation erases the selected system disk. DHCP or static IPv4 is detected automatically.
+Installation starts automatically after preflight and erases the selected system disk.
+DHCP or static IPv4 is detected automatically.
 EOF
 }
 
@@ -723,7 +724,7 @@ unload_live_installer() {
 }
 
 main() {
-    local cmd confirmation
+    local cmd
 
     while (( $# )); do
         case "$1" in
@@ -787,15 +788,12 @@ main() {
     fi
 
     if [[ -n "${admin_password:-}" ]]; then
-        printf '\nSave these RouterOS credentials before continuing:\n  User: admin\n  Password: %s\n' "$admin_password"
+        printf '\nSave these RouterOS credentials for the first login:\n  User: admin\n  Password: %s\n' "$admin_password"
     else
         printf '\nThis image retains the factory admin login. Limit management access in the VPS firewall and set a password from the console at first boot.\n'
     fi
 
-    printf '\nALL DATA on %s will be erased. Verify you have a snapshot and working VPS console.\n' "$disk"
-    printf 'Type the full target disk path (%s) to install: ' "$disk" >&2
-    read -r confirmation < /dev/tty || die 'Interactive disk confirmation is required.'
-    [[ "$confirmation" == "$disk" ]] || die 'Installation cancelled.'
+    printf '\nALL DATA on %s will be erased. Starting installation automatically.\n' "$disk"
 
     if [[ "$install_mode" == live ]]; then
         select_live_disk
